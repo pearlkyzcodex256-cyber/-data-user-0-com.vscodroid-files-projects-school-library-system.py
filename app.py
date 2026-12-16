@@ -1,22 +1,34 @@
 import sqlite3
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
-import pandas as pd
-import streamlit as st
+from flask import Flask, jsonify, render_template, request
 
 
+app = Flask(__name__)
 DB_PATH = Path(__file__).with_name("library.db")
 
 
-def get_connection():
+def connect_db():
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
+@contextmanager
+def db_connection():
+    connection = connect_db()
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
 def initialize_database():
-    with get_connection() as connection:
+    with db_connection() as connection:
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS books (
@@ -30,68 +42,9 @@ def initialize_database():
             )
             """
         )
-
-
-def add_book(title, author, isbn, category, copies):
-    with get_connection() as connection:
         connection.execute(
             """
-            INSERT INTO books (title, author, isbn, category, copies, available)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (title.strip(), author.strip(), isbn.strip(), category.strip(), copies, copies),
-        )
-
-
-def delete_book(book_id):
-    with get_connection() as connection:
-        connection.execute("DELETE FROM books WHERE id = ?", (book_id,))
-
-
-def borrow_book(book_id, borrower):
-    with get_connection() as connection:
-        book = connection.execute(
-            "SELECT available FROM books WHERE id = ?", (book_id,)
-        ).fetchone()
-        if not book or book["available"] < 1:
-            return False
-        connection.execute(
-            "UPDATE books SET available = available - 1 WHERE id = ?", (book_id,)
-        )
-        connection.execute(
-            """
-            INSERT INTO loans (book_id, borrower, loan_date)
-            VALUES (?, ?, ?)
-            """,
-            (book_id, borrower.strip(), date.today().isoformat()),
-        )
-        return True
-
-
-def return_book(book_id, loan_id):
-    with get_connection() as connection:
-        connection.execute(
-            "UPDATE loans SET returned = 1, return_date = ? WHERE id = ?",
-            (date.today().isoformat(), loan_id),
-        )
-        connection.execute(
-            "UPDATE books SET available = available + 1 WHERE id = ?", (book_id,)
-        )
-
-
-initialize_database()
-
-st.set_page_config(page_title="School Library", page_icon="📚", layout="wide")
-st.title("📚 School Library System")
-
-with get_connection() as connection:
-    loan_table_exists = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='loans'"
-    ).fetchone()
-    if not loan_table_exists:
-        connection.execute(
-            """
-            CREATE TABLE loans (
+            CREATE TABLE IF NOT EXISTS loans (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 book_id INTEGER NOT NULL,
                 borrower TEXT NOT NULL,
@@ -103,124 +56,184 @@ with get_connection() as connection:
             """
         )
 
-with get_connection() as connection:
-    books = connection.execute(
-        "SELECT * FROM books ORDER BY title COLLATE NOCASE"
-    ).fetchall()
 
-tab_catalog, tab_loans, tab_add = st.tabs(["Catalog", "Loans", "Add a book"])
+def error(message, status):
+    return jsonify({"error": message}), status
 
-with tab_catalog:
-    search = st.text_input("Search title, author, ISBN, or category")
 
-    filtered = [
-        dict(book)
-        for book in books
-        if not search
-        or search.lower()
-        in " ".join(
-            str(book[column] or "")
-            for column in ("title", "author", "isbn", "category")
-        ).lower()
-    ]
+@app.get("/")
+def home():
+    return render_template("index.html")
 
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Book titles", len(books))
-    col2.metric("Total copies", sum(book["copies"] for book in books))
-    col3.metric(
-        "Available copies", sum(book["available"] for book in books)
-    )
 
-    if filtered:
-        st.dataframe(
-            pd.DataFrame(filtered).drop(columns=["id"]),
-            use_container_width=True,
-            hide_index=True,
+@app.get("/api/books")
+def list_books():
+    search = request.args.get("search", "").strip()
+    with db_connection() as connection:
+        if search:
+            pattern = f"%{search}%"
+            rows = connection.execute(
+                """
+                SELECT * FROM books
+                WHERE title LIKE ? OR author LIKE ? OR isbn LIKE ? OR category LIKE ?
+                ORDER BY title COLLATE NOCASE
+                """,
+                (pattern, pattern, pattern, pattern),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM books ORDER BY title COLLATE NOCASE"
+            ).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
+@app.post("/api/books")
+def add_book():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error("Request body must be a JSON object.", 400)
+    title_value = data.get("title", "")
+    author_value = data.get("author", "")
+    isbn_value = data.get("isbn", "")
+    category_value = data.get("category", "")
+    title = title_value.strip() if isinstance(title_value, str) else ""
+    author = author_value.strip() if isinstance(author_value, str) else ""
+    isbn = isbn_value.strip() if isinstance(isbn_value, str) else ""
+    category = category_value.strip() if isinstance(category_value, str) else ""
+    copies = data.get("copies", 1)
+
+    if not title or not author:
+        return error("Title and author are required.", 400)
+    if isinstance(copies, bool) or not isinstance(copies, int) or copies < 1:
+        return error("Copies must be a positive whole number.", 400)
+
+    with db_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO books (title, author, isbn, category, copies, available)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (title, author, isbn, category, copies, copies),
         )
+        book = connection.execute(
+            "SELECT * FROM books WHERE id = ?", (cursor.lastrowid,)
+        ).fetchone()
+    return jsonify(dict(book)), 201
 
-        selected_id = st.selectbox(
-            "Select a book",
-            options=[book["id"] for book in filtered],
-            format_func=lambda book_id: next(
-                f'{book["title"]} — {book["author"]}'
-                for book in filtered
-                if book["id"] == book_id
-            ),
-        )
 
-        selected = next(book for book in filtered if book["id"] == selected_id)
-        action_col1, action_col2 = st.columns(2)
+@app.delete("/api/books/<int:book_id>")
+def remove_book(book_id):
+    with db_connection() as connection:
+        book = connection.execute(
+            "SELECT id FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if not book:
+            return error("Book not found.", 404)
+        active_loan = connection.execute(
+            "SELECT 1 FROM loans WHERE book_id = ? AND returned = 0",
+            (book_id,),
+        ).fetchone()
+        if active_loan:
+            return error("Return this book's active loans before deleting it.", 409)
+        connection.execute("DELETE FROM loans WHERE book_id = ?", (book_id,))
+        connection.execute("DELETE FROM books WHERE id = ?", (book_id,))
+    return jsonify({"message": "Book deleted."})
 
-        with action_col1:
-            borrower = st.text_input("Borrower name")
-            if st.button("Borrow", disabled=selected["available"] < 1):
-                if borrower.strip():
-                    if borrow_book(selected_id, borrower):
-                        st.success("Book borrowed.")
-                        st.rerun()
-                    else:
-                        st.error("No copies are currently available.")
-                else:
-                    st.warning("Enter the borrower name.")
 
-        with action_col2:
-            if st.button("Delete book", type="secondary"):
-                delete_book(selected_id)
-                st.success("Book deleted.")
-                st.rerun()
-    else:
-        st.info("No books found.")
-
-with tab_loans:
-    with get_connection() as connection:
-        active_loans = connection.execute(
+@app.get("/api/loans")
+def list_loans():
+    with db_connection() as connection:
+        rows = connection.execute(
             """
             SELECT loans.id, loans.book_id, loans.borrower, loans.loan_date,
                    books.title, books.author
             FROM loans
             JOIN books ON books.id = loans.book_id
             WHERE loans.returned = 0
-            ORDER BY loans.loan_date DESC
+            ORDER BY loans.loan_date DESC, loans.id DESC
             """
         ).fetchall()
+    return jsonify([dict(row) for row in rows])
 
-    st.subheader("Active loans")
-    if active_loans:
-        loan_rows = [dict(loan) for loan in active_loans]
-        st.dataframe(
-            pd.DataFrame(loan_rows).drop(columns=["id", "book_id"]),
-            use_container_width=True,
-            hide_index=True,
+
+@app.post("/api/books/<int:book_id>/borrow")
+def borrow_book(book_id):
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return error("Request body must be a JSON object.", 400)
+    borrower = data.get("borrower", "")
+    borrower = borrower.strip() if isinstance(borrower, str) else ""
+    if not borrower:
+        return error("Borrower name is required.", 400)
+
+    with db_connection() as connection:
+        book = connection.execute(
+            "SELECT id, available FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if not book:
+            return error("Book not found.", 404)
+        if book["available"] < 1:
+            return error("No copies are currently available.", 409)
+        updated = connection.execute(
+            "UPDATE books SET available = available - 1 WHERE id = ? AND available > 0",
+            (book_id,),
         )
-
-        loan_id = st.selectbox(
-            "Select an active loan",
-            options=[loan["id"] for loan in active_loans],
-            format_func=lambda item_id: next(
-                f'{loan["borrower"]} — {loan["title"]}'
-                for loan in active_loans
-                if loan["id"] == item_id
-            ),
+        if updated.rowcount != 1:
+            return error("No copies are currently available.", 409)
+        cursor = connection.execute(
+            """
+            INSERT INTO loans (book_id, borrower, loan_date)
+            VALUES (?, ?, ?)
+            """,
+            (book_id, borrower, date.today().isoformat()),
         )
-        loan = next(loan for loan in active_loans if loan["id"] == loan_id)
-        if st.button("Mark as returned"):
-            return_book(loan["book_id"], loan_id)
-            st.success("Book returned.")
-            st.rerun()
-    else:
-        st.info("There are no active loans.")
+        loan = connection.execute(
+            """
+            SELECT loans.id, loans.book_id, loans.borrower, loans.loan_date,
+                   books.title, books.author
+            FROM loans JOIN books ON books.id = loans.book_id
+            WHERE loans.id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+    return jsonify(dict(loan)), 201
 
-with tab_add:
-    with st.form("add_book_form", clear_on_submit=True):
-        title = st.text_input("Title")
-        author = st.text_input("Author")
-        isbn = st.text_input("ISBN")
-        category = st.text_input("Category")
-        copies = st.number_input("Number of copies", min_value=1, step=1)
 
-        if st.form_submit_button("Add book", type="primary"):
-            if title.strip() and author.strip():
-                add_book(title, author, isbn, category, int(copies))
-                st.success("Book added.")
-            else:
-                st.warning("Title and author are required.")
+@app.post("/api/loans/<int:loan_id>/return")
+def return_book(loan_id):
+    with db_connection() as connection:
+        loan = connection.execute(
+            "SELECT id, book_id FROM loans WHERE id = ? AND returned = 0",
+            (loan_id,),
+        ).fetchone()
+        if not loan:
+            return error("Active loan not found.", 404)
+        connection.execute(
+            "UPDATE loans SET returned = 1, return_date = ? WHERE id = ?",
+            (date.today().isoformat(), loan_id),
+        )
+        connection.execute(
+            "UPDATE books SET available = available + 1 WHERE id = ?",
+            (loan["book_id"],),
+        )
+    return jsonify({"message": "Book returned."})
+
+
+@app.get("/api/stats")
+def stats():
+    with db_connection() as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) AS titles, COALESCE(SUM(copies), 0) AS copies, "
+            "COALESCE(SUM(available), 0) AS available FROM books"
+        ).fetchone()
+        active_loans = connection.execute(
+            "SELECT COUNT(*) FROM loans WHERE returned = 0"
+        ).fetchone()[0]
+    return jsonify({**dict(row), "active_loans": active_loans})
+
+
+initialize_database()
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=8501, debug=False)
